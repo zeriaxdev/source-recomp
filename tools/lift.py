@@ -1210,6 +1210,23 @@ class JumpTables:
 MSK_BITS = {8: 0xff, 16: 0xffff, 32: 0xffffffff}
 SETJMP_IMPORTS = frozenset({'_setjmp', 'setjmp', '__sigsetjmp', 'sigsetjmp'})
 
+# Guest functions replaced by a runtime shim: Source's Coroutine_* API switches
+# stacks with setjmp/longjmp, which needs host frames parked on a host thread
+# (runtime/coroutine.c). The exported entries become rt_guest_interpose calls.
+INTERPOSE_NAMES = frozenset({
+    'Coroutine_Create', 'Coroutine_Continue', 'Coroutine_Cancel', 'Coroutine_DebugBreak',
+    'Coroutine_DebugAssert', 'Coroutine_YieldToMain', 'Coroutine_IsActive',
+    'Coroutine_GetCurrentlyActive', 'Coroutine_ReleaseThreadMemory', 'Coroutine_Test',
+    'Coroutine_ValidateGlobals', 'Coroutine_GetStackDepth',
+})
+def interposed_entries(layout):
+    found = {}
+    for module in layout['modules']:
+        for address, name in (module.get('names') or {}).items():
+            if name in INTERPOSE_NAMES:
+                found[int(address, 16)] = name
+    return found
+
 
 def import_called(target, insns, imports, tables):
     """Import reached by a direct call: its thunk, or a PLT stub jumping through
@@ -1786,6 +1803,14 @@ def _generate_job(job):
                 continue
             if entry in functions:
                 continue
+            interposed = _JOB.get('interposed', {})
+            if entry in interposed:
+                functions[entry] = (
+                    '#undef RT_MEM\n#define RT_MEM mem_\n'
+                    f'static void fn_{entry:x}(CPU *restrict c) {{\n'
+                    f'    rt_guest_interpose(c, "{interposed[entry]}");\n'
+                    '}\n#undef RT_MEM\n#define RT_MEM M', 1)
+                continue
             callees, report = set(), {}
             try:
                 if not _claim(entry):
@@ -1989,7 +2014,7 @@ def generate_sharded(layout, specs, whole_game, objdump, disasm_cache, out_dir, 
             # mode prudent (un second passage, ~35 s pour Portal 2).
             shutil.rmtree(parts, ignore_errors=True)
             parts.mkdir(parents=True)
-            _JOB.update(layout=layout, insns=insns, imports=imports, entries=frozenset(entries), low=low, span=span,
+            _JOB.update(layout=layout, insns=insns, imports=imports, entries=frozenset(entries), low=low, span=span, interposed=interposed_entries(layout),
                         optional=frozenset(roots - named), named=frozenset(named),
                         claims=context.RawArray('B', (span + 7) // 8), lock=context.Lock(), parts=str(parts),
                         tables=JumpTables(layout, insns), abi=abi)

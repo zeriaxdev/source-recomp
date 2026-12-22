@@ -410,6 +410,8 @@ int rt_shim(CPU *c, const char *name);
 int rt_guest_readable(uint32_t address);   // diagnostic : page hôte lisible
 CPU *rt_shim_cpu(void);   // CPU du shim en cours sur ce thread, NULL hors shim
 void *rt_span(CPU *c, uint32_t address, uint64_t length);
+// Interposed guest function (Source Coroutine_* API): runtime/coroutine.c
+void rt_guest_interpose(CPU *c, const char *name);
 void *rt_write_span(CPU *c, uint32_t address, uint64_t length);
 uint32_t rt_string_length(CPU *c, uint32_t address);
 

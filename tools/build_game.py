@@ -370,7 +370,9 @@ def main():
     args.out.parent.mkdir(parents=True, exist_ok=True)
     write_link_response(response, objects)
     temporary = args.out.with_name(f'.{args.out.name}.tmp')
-    link_flags = (['-fprofile-instr-generate'] if args.pgo_generate else []) + \
+    # -no_compact_unwind: profile-instrumented generated functions can exceed ld's
+    # 24-bit compact-unwind offset; the training binary does not need it.
+    link_flags = (['-fprofile-instr-generate', '-Wl,-no_compact_unwind'] if args.pgo_generate else []) + \
         ([f'-Wl,-order_file,{args.order_file}'] if args.order_file else [])
     subprocess.run(['clang', f'@{response}', *HOST_LIBS, *link_flags, '-o', str(temporary)], check=True)
     os.replace(temporary, args.out)

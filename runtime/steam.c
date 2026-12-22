@@ -917,16 +917,32 @@ static void unregister_result(uint32_t object, uint64_t call) {
     pthread_mutex_unlock(&lock);
 }
 
-// Callbacks dont la disposition i386 (uint64 alignés sur 4) ne diffère de
-// l'hôte ARM64 (alignés sur 8) que par le remplissage final : mêmes champs aux
-// mêmes décalages, on recopie seulement la taille invitée.
+// Callbacks whose guest i386 layout differs from the host ARM64 layout because
+// uint64 members are 4-byte aligned on i386 and 8-byte aligned on ARM64.
+// Tail-padding entries keep every field at the same offset and only differ in the
+// final size, so the guest prefix of the host bytes is the whole guest struct.
+// LobbyCreated_t is repacked field by field (EResult, then uint64 lobby).
 static const struct { int32_t id, host, guest; } tail_padding[] = {
+    {304, 16, 12},    // PersonaStateChange_t { uint64 m_ulSteamID; int m_nChangeFlags; }
+    {504, 24, 20},    // LobbyEnter_t { uint64 lobby; uint32 permissions; bool locked; uint32 response; }
+    {505, 24, 20},    // LobbyDataUpdate_t { uint64 lobby; uint64 member; uint8 success; }
+    {506, 32, 28},    // LobbyChatUpdate_t { uint64, uint64, uint64, uint32 }
+    {512, 24, 20},    // LobbyKicked_t { uint64, uint64, uint8 }
+    {1203, 16, 12},   // P2PSessionConnectFail_t { CSteamID, uint8 }
     {2002, 16, 12},   // GameStatsSessionClosed_t { uint64 m_ulSessionID; EResult m_eResult; }
 };
-int steam_callback_guest_size(int32_t id, int32_t host_size) {
+static bool steam_callback_translate(int32_t id, const void *host, int32_t host_size, void *guest, int32_t guest_size) {
+    if (id == 513 && host_size == 16 && guest_size == 12) {   // LobbyCreated_t: EResult, 4 bytes padding, uint64 lobby
+        memcpy(guest, host, 4);
+        memcpy((uint8_t *)guest + 4, (const uint8_t *)host + 8, 8);
+        return true;
+    }
     for (size_t i = 0; i < sizeof(tail_padding) / sizeof(*tail_padding); ++i)
-        if (tail_padding[i].id == id && tail_padding[i].host == host_size) return tail_padding[i].guest;
-    return host_size;
+        if (tail_padding[i].id == id && tail_padding[i].host == host_size && tail_padding[i].guest == guest_size) {
+            memcpy(guest, host, (size_t)guest_size);
+            return true;
+        }
+    return false;
 }
 
 // Appelle Run sur l'objet invité après avoir vérifié GetCallbackSizeBytes.
@@ -934,15 +950,21 @@ static void deliver(CPU *c, uint32_t object, int32_t id, const void *data, int32
                     int result, int failed, uint64_t call) {
     uint32_t vtable = R32(object);
     int32_t expected = (int32_t)rt_invoke(c, R32(vtable + 8), &object, 1);
-    if (expected != size && expected == steam_callback_guest_size(id, size)) size = expected;
+    uint8_t *translated = NULL;
+    if (expected != size && expected > 0 && (translated = malloc((size_t)expected)) != NULL) {
+        if (steam_callback_translate(id, data, size, translated, expected)) { data = translated; size = expected; }
+        else { free(translated); translated = NULL; }
+    }
     if (expected != size) {
+        free(translated);
         snprintf(message, sizeof(message), "Steam: callback %d is %d bytes on the host but the guest object expects %d",
                  id, size, expected);
         rt_trap(c, c->eip, message);
     }
     uint32_t buffer = rt_alloc(size > 0 ? (uint32_t)size : 1);
-    if (!buffer) rt_trap(c, c->eip, "Steam: callback buffer allocation failed");
+    if (!buffer) { free(translated); rt_trap(c, c->eip, "Steam: callback buffer allocation failed"); }
     if (size > 0) memcpy(GPTR(buffer), data, (size_t)size);
+    free(translated);
     if (result) {
         uint32_t args[] = {object, buffer, failed ? 1u : 0u, (uint32_t)call, (uint32_t)(call >> 32)};
         rt_invoke(c, R32(vtable + 4), args, 5);

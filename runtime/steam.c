@@ -854,7 +854,18 @@ static int method_shim(CPU *c, const char *name) {
     uint32_t object = R32(self);
     void *host = object && R32(object) == table ? steam_proxy_host(object) : NULL;
     if (!host) fail(c, "Steam: %s called on an object that is not a %s proxy", name, interface_version((size_t)iface));
+    uint32_t ta0 = R32(self + 4), ta1 = R32(self + 8), ta2 = R32(self + 12);
     m->fn(c, host, self + 4, sret);
+    if (trace && (strstr(name, "Auth") || strstr(name, "Ticket") || strstr(name, "SteamID")))
+        fprintf(stderr, "[steam] %s(%#x,%#x,%#x) -> %#x:%#x\n", name, ta0, ta1, ta2, c->eax, c->edx);
+    if (trace && strstr(name, "GetAuthSessionTicket") && ta0 && ta2) {
+        const unsigned char *b = GPTR(ta0);
+        fprintf(stderr, "[steam] ticket size=%u bytes=%02x%02x%02x%02x%02x%02x%02x%02x\n", R32(ta2), b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7]);
+    }
+    if (trace && strstr(name, "BeginAuthSession") && ta0) {
+        const unsigned char *b = GPTR(ta0);
+        fprintf(stderr, "[steam] authin size=%u bytes=%02x%02x%02x%02x%02x%02x%02x%02x\n", ta1, b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7]);
+    }
     if (trace && strstr(name, "CreateLobby")) fprintf(stderr, "[steam] CreateLobby returned %#x:%#x\n", c->eax, c->edx);
     if (m->sret) steam_pop_hidden_pointer(c);
     return 1;
@@ -1015,6 +1026,10 @@ static void deliver(CPU *c, uint32_t object, int32_t id, const void *data, int32
 static void dispatch_callback(CPU *c, int32_t id, const void *data, int32_t size, int server) {
     static int trace = -1; if (trace < 0) trace = getenv("P2_STEAM_TRACE") != NULL;
     if (trace) fprintf(stderr, "[steam] callback id=%d size=%d server=%d\n", id, size, server);
+    if (trace && id == 143 && data && size >= 12) {
+        const unsigned char *b = data; uint32_t response; memcpy(&response, b + 8, 4);
+        fprintf(stderr, "[steam] ValidateAuthTicketResponse response=%u\n", response);
+    }
     pthread_mutex_lock(&lock);
     size_t count = 0;
     uint32_t *targets = callback_count ? malloc(callback_count * sizeof(*targets)) : NULL;

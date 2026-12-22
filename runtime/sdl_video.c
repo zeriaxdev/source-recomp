@@ -517,6 +517,45 @@ static void drawable_size(SDL_Window *window, int *w, int *h) {
     *w *= window_scale_value; *h *= window_scale_value;
 }
 
+// Échelle physique réelle de la fenêtre (pixels SDL / points) : 2 sur une
+// dalle Retina, 1 quand macOS passe l'écran dans un mode non HiDPI en plein
+// écran (par exemple 1920×1200 1x choisi depuis le menu Vidéo).
+static int physical_window_scale(SDL_Window *window) {
+    int w = 0, h = 0, pw = 0, ph = 0;
+    SDL_GetWindowSize(window, &w, &h);
+    SDL_GetWindowSizeInPixels(window, &pw, &ph);
+    if (w <= 0 || h <= 0 || pw <= 0 || ph <= 0) return rt_sdl_display_scale();
+    int sx = (pw + w / 2) / w, sy = (ph + h / 2) / h;
+    int scale = sx < sy ? sx : sy;
+    return scale < 1 ? 1 : scale;
+}
+
+// Après SDL_SetWindowFullscreen : en plein écran la surface a la taille du
+// mode d'affichage réel (souvent 1x), pas points × échelle Retina. Sans cette
+// mise à jour, le jeu gardait l'ancienne échelle (2) et croyait la fenêtre
+// deux fois plus grande que la surface : interface et souris décalées.
+// En sortie de plein écran, l'échelle et les modes d'avant sont restaurés.
+static int fullscreen_saved_window_scale, fullscreen_saved_display_scale;
+static void sync_fullscreen_scale(SDL_Window *window, int was_fullscreen) {
+    if (!window || display_scale_forced || !retina_enabled()) return;
+    int is_fullscreen = (SDL_GetWindowFlags(window) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP)) != 0;
+    if (is_fullscreen == was_fullscreen) return;
+    if (!display_scale_value) rt_sdl_display_scale();
+    if (is_fullscreen) {
+        fullscreen_saved_window_scale = window_scale_value;
+        fullscreen_saved_display_scale = display_scale_value;
+        int scale = physical_window_scale(window);
+        if (display_scale_value != scale) {
+            fprintf(stderr, "[sdl] Retina: display scale %d (plein écran)\n", scale);
+            display_scale_value = scale;
+        }
+        set_backing(window, scale);
+    } else {
+        if (fullscreen_saved_display_scale > 0) display_scale_value = fullscreen_saved_display_scale;
+        if (fullscreen_saved_window_scale > 0) set_backing(window, fullscreen_saved_window_scale);
+    }
+}
+
 // Journal de la géométrie réelle de la fenêtre (points, pixels de la surface,
 // position, plein écran, zone sûre sous l'encoche), écrit à chaque changement :
 // sert à diagnostiquer les décalages souris/image en plein écran.
@@ -832,8 +871,11 @@ static int sdl_video(CPU *c, const char *name) {
     else if (!strcmp(n, "SetWindowBordered")) SDL_SetWindowBordered(WINDOW(0), rt_arg32(c, 1) ? SDL_TRUE : SDL_FALSE);
     else if (!strcmp(n, "SetWindowFullscreen")) {
         SDL_Window *w = WINDOW(0);
+        uint32_t before = w ? SDL_GetWindowFlags(w) : 0;
+        int was_fullscreen = (before & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP)) != 0;
         r = (uint32_t)SDL_SetWindowFullscreen(w, rt_arg32(c, 1));
         fprintf(stderr, "[sdl] SetWindowFullscreen(0x%x) = %d\n", rt_arg32(c, 1), (int)r);
+        if (!r) sync_fullscreen_scale(w, was_fullscreen);
         log_geometry(w, "plein écran");
     }
     else if (!strcmp(n, "SetWindowDisplayMode")) {

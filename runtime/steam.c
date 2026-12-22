@@ -840,7 +840,7 @@ static int method_shim(CPU *c, const char *name) {
     pthread_mutex_unlock(&lock);
     if (iface < 0) return 0;
     static int trace = -1; if (trace < 0) trace = getenv("P2_STEAM_TRACE") != NULL;
-    if (trace && (strstr(name, "Lobby") || strstr(name, "ServerList") || strstr(name, "Ping") || strstr(name, "Server"))) fprintf(stderr, "[steam] call %s\n", name);
+    if (trace && (strstr(name, "Lobby") || strstr(name, "ServerList") || strstr(name, "Ping") || strstr(name, "Server") || (strstr(name, "RemoteStore") || strstr(name, "REMOTESTORAGE") || strstr(name, "RemoteStorage")))) fprintf(stderr, "[steam] call %s\n", name);
     if (mm_servers_call(c, name, table, iface)) return 1;
     const SteamMethodInfo *m = find_method(name);
     if ((!m || !m->fn) && virtual_bridge(c, name, table, iface)) return 1;

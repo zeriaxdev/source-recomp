@@ -34,8 +34,11 @@ static int nonlocal_shim(CPU *c, const char *name) {
         rt_span(c, env, 28);
         if (R32(env + 24)) { rt_span(c, env + 28, 8); rt_signal_set_blocked_mask(R64(env + 28)); }
         uint32_t sp = R32(env + 16), pc = R32(env + 20);
-        // The target frame must still be active: it lies above this call.
-        if (sp < c->esp + 4) rt_trap(c, c->eip, "longjmp to a frame that has already returned");
+        // No single-stack check: Source's coroutines (libvstdlib Coroutine_Create /
+        // Coroutine_YieldToMain, used by the game-mode path) switch stacks with
+        // setjmp/longjmp, so the target SP legitimately lies on another stack (often
+        // below this call's). Plain glibc longjmp does not check either; only
+        // __longjmp_chk would, and the game does not use it for coroutines.
         c->ebx = R32(env); c->esi = R32(env + 4); c->edi = R32(env + 8); c->ebp = R32(env + 12);
         c->eax = value ? value : 1;
         // rt_dispatch pops the return address after a shim: make it the saved

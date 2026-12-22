@@ -704,6 +704,39 @@ static int virtual_bridge(CPU *c, const char *name, uint32_t table, long iface) 
         else { typedef void (*T)(void *); ((T)methods[43])(host); }
         return 1;
     }
+    if (!strcmp(name, "SteamUser021::GetAvailableVoice")) {
+        // EVoiceResult GetAvailableVoice(uint32 *pcbCompressed, uint32 *pcbUncompressed_Deprecated, uint32 nRate):
+        // called when a lobby with voice chat initializes. Out pointers are raw uint32.
+        uint32_t object = R32(c->esp + 4), a = c->esp + 8;
+        void *host = object && R32(object) == table ? steam_proxy_host(object) : NULL;
+        if (!host) fail(c, "Steam: %s called on an object that is not a %s proxy", name, interface_version((size_t)iface));
+        uint32_t pcompressed = R32(a), puncompressed = R32(a + 4), compressed = 0, uncompressed = 0;
+        typedef int32_t (*T)(void *, uint32_t *, uint32_t *, uint32_t);
+        int32_t result = ((T)(*(void ***)host)[9])(host, pcompressed ? &compressed : NULL,
+                                                    puncompressed ? &uncompressed : NULL, R32(a + 8));
+        if (pcompressed) memcpy(rt_write_span(c, pcompressed, 4), &compressed, 4);
+        if (puncompressed) memcpy(rt_write_span(c, puncompressed, 4), &uncompressed, 4);
+        c->eax = (uint32_t)result;
+        return 1;
+    }
+    if (!strcmp(name, "SteamUser021::GetVoice")) {
+        // EVoiceResult GetVoice(bool bWantCompressed, void *pDest, uint32 cbDest, uint32 *pnWritten,
+        //   bool bWantUncompressed, void *pUncompDest, uint32 cbUncompDest, uint32 *pnUncompWritten):
+        uint32_t object = R32(c->esp + 4), a = c->esp + 8;
+        void *host = object && R32(object) == table ? steam_proxy_host(object) : NULL;
+        if (!host) fail(c, "Steam: %s called on an object that is not a %s proxy", name, interface_version((size_t)iface));
+        uint32_t dest = R32(a + 4), cbDest = R32(a + 8), pwritten = R32(a + 12);
+        uint32_t undest = R32(a + 20), cbUn = R32(a + 24), punwritten = R32(a + 28);
+        uint32_t written = 0, unwritten = 0;
+        typedef int32_t (*T)(void *, bool, void *, uint32_t, uint32_t *, bool, void *, uint32_t, uint32_t *);
+        int32_t result = ((T)(*(void ***)host)[10])(host, R8(a) != 0,
+            dest && cbDest ? GPTR(dest) : NULL, cbDest, pwritten ? &written : NULL,
+            R8(a + 16) != 0, undest && cbUn ? GPTR(undest) : NULL, cbUn, punwritten ? &unwritten : NULL);
+        if (pwritten) memcpy(rt_write_span(c, pwritten, 4), &written, 4);
+        if (punwritten) memcpy(rt_write_span(c, punwritten, 4), &unwritten, 4);
+        c->eax = (uint32_t)result;
+        return 1;
+    }
     if (!strcmp(name, "SteamNetworking006::GetP2PSessionState")) {
         // bool GetP2PSessionState(CSteamID steamIDRemote, P2PSessionState_t *pConnectionState);
         // The struct is 20 bytes of flags/ints/uint32/uint16, same layout on both sides.
@@ -806,6 +839,8 @@ static int method_shim(CPU *c, const char *name) {
     uint32_t table = iface < 0 || ((size_t)iface < steam_interface_count && !vtables) ? 0 : *interface_vtable((size_t)iface);
     pthread_mutex_unlock(&lock);
     if (iface < 0) return 0;
+    static int trace = -1; if (trace < 0) trace = getenv("P2_STEAM_TRACE") != NULL;
+    if (trace && (strstr(name, "Lobby") || strstr(name, "ServerList") || strstr(name, "Ping") || strstr(name, "Server"))) fprintf(stderr, "[steam] call %s\n", name);
     if (mm_servers_call(c, name, table, iface)) return 1;
     const SteamMethodInfo *m = find_method(name);
     if ((!m || !m->fn) && virtual_bridge(c, name, table, iface)) return 1;
@@ -820,6 +855,7 @@ static int method_shim(CPU *c, const char *name) {
     void *host = object && R32(object) == table ? steam_proxy_host(object) : NULL;
     if (!host) fail(c, "Steam: %s called on an object that is not a %s proxy", name, interface_version((size_t)iface));
     m->fn(c, host, self + 4, sret);
+    if (trace && strstr(name, "CreateLobby")) fprintf(stderr, "[steam] CreateLobby returned %#x:%#x\n", c->eax, c->edx);
     if (m->sret) steam_pop_hidden_pointer(c);
     return 1;
 }
@@ -890,6 +926,7 @@ static void register_callback(CPU *c, uint32_t object, int32_t id) {
         pthread_mutex_unlock(&lock); rt_trap(c, c->eip, "Steam: out of memory");
     }
     callbacks[i] = (Registered){object, id};
+    if (getenv("P2_STEAM_TRACE")) fprintf(stderr, "[steam] register callback id=%d object=%#x\n", id, object);
     if (i == callback_count) ++callback_count;
     pthread_mutex_unlock(&lock);
 }
@@ -976,6 +1013,8 @@ static void deliver(CPU *c, uint32_t object, int32_t id, const void *data, int32
 }
 
 static void dispatch_callback(CPU *c, int32_t id, const void *data, int32_t size, int server) {
+    static int trace = -1; if (trace < 0) trace = getenv("P2_STEAM_TRACE") != NULL;
+    if (trace) fprintf(stderr, "[steam] callback id=%d size=%d server=%d\n", id, size, server);
     pthread_mutex_lock(&lock);
     size_t count = 0;
     uint32_t *targets = callback_count ? malloc(callback_count * sizeof(*targets)) : NULL;
@@ -1016,6 +1055,7 @@ static struct {
     bool (*result)(int32_t, uint64_t, void *, int32_t, int32_t, bool *);
 } dispatch;
 static void run_callbacks(CPU *c, int server) {
+    static int trace_ids = -1; if (trace_ids < 0) trace_ids = getenv("P2_STEAM_TRACE") != NULL;
     if (!manual_dispatch || dispatching[server]) return;   // pas de ré-entrance, comme la dylib
     int32_t pipe = dispatch.pipe[server]();
     if (!pipe) return;
@@ -1026,6 +1066,7 @@ static void run_callbacks(CPU *c, int server) {
     bool (*result)(int32_t, uint64_t, void *, int32_t, int32_t, bool *) = dispatch.result;
     CallbackMsg msg;
     while (next(pipe, &msg)) {
+        if (trace_ids) fprintf(stderr, "[steam] pump id=%d size=%d server=%d\n", msg.id, msg.size, server);
         if (msg.id == CALL_COMPLETED && msg.size >= 16) {
             uint64_t call; int32_t id; uint32_t size;
             memcpy(&call, msg.param, 8); memcpy(&id, msg.param + 8, 4); memcpy(&size, msg.param + 12, 4);
@@ -1092,6 +1133,7 @@ static void enable_manual_dispatch(CPU *c) {
     dispatch.release = FLAT(void (*)(int32_t), "SteamAPI_ManualDispatch_FreeLastCallback");
     dispatch.result = FLAT(bool (*)(int32_t, uint64_t, void *, int32_t, int32_t, bool *), "SteamAPI_ManualDispatch_GetAPICallResult");
     manual_dispatch = 1;
+    if (getenv("P2_STEAM_TRACE")) fprintf(stderr, "[steam] manual dispatch enabled\n");
 }
 
 static void log_once(int *done, const char *what) {
@@ -1202,6 +1244,8 @@ static int steam_shim(CPU *c, const char *name) {
     } else if (!strcmp(name, "SteamAPI_RestartAppIfNecessary")) {
         c->eax = FLAT(bool (*)(uint32_t), "SteamAPI_RestartAppIfNecessary")(arg(c, 0));
     } else if (!strcmp(name, "SteamAPI_RunCallbacks")) {
+        static int rc_seen = 0;
+        if (getenv("P2_STEAM_TRACE") && rc_seen < 3) { fprintf(stderr, "[steam] RunCallbacks manual=%d\n", manual_dispatch); ++rc_seen; }
         steam_deliver_warnings(c);
         run_callbacks(c, 0);
     } else if (!strcmp(name, "SteamGameServer_RunCallbacks")) {
@@ -1232,8 +1276,13 @@ static int steam_shim(CPU *c, const char *name) {
     } else if (!strcmp(name, "SteamAPI_ReleaseCurrentThreadMemory")) {
         FLAT(void (*)(void), "SteamAPI_ReleaseCurrentThreadMemory")();
     } else if (!strcmp(name, "SteamAPI_Init")) {
-        // Références internes du libsteam_api.so invité : forwarding plat, comme SteamAPI_InitSafe.
-        c->eax = FLAT(bool (*)(void), "SteamAPI_Init")();
+        // L4D2's engine calls the old flat SteamAPI_Init: forward it and enable the
+        // manual callback pump like SteamAPI_InitSafe does (without it RunCallbacks
+        // never delivers anything: no LobbyCreated_t, no GameLobbyJoinRequested_t).
+        set_app_id();
+        bool ok = FLAT(bool (*)(void), "SteamAPI_Init")();
+        if (ok) enable_manual_dispatch(c);
+        c->eax = ok;
     } else if (!strcmp(name, "SteamAPI_IsSteamRunning")) {
         c->eax = FLAT(bool (*)(void), "SteamAPI_IsSteamRunning")();
     } else if (!strcmp(name, "SteamAPI_GetSteamInstallPath")) {

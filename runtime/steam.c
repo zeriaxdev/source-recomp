@@ -436,8 +436,9 @@ static MmResponse *mm_response(uint32_t guest, int kind) {
     return r;
 }
 
-// MatchMakingKeyValuePair_t ** filters (guest array of {const char *key, *value}) to
-// a host array of pointers to host pairs; strings stay the guest copies (mapped host memory).
+// MatchMakingKeyValuePair_t ** filters: the SDK struct holds two inline 256-byte
+// C strings ({ char m_szKey[256]; char m_szValue[256]; }), NOT pointers.
+// (Reading the first 4 chars of m_szKey as a pointer crashed on "game...")
 typedef struct { const char *key, *value; } MmFilter;
 static MmFilter **mm_filters(CPU *c, uint32_t array, uint32_t count, MmFilter **items_out) {
     if (!array || !count) { *items_out = NULL; return NULL; }
@@ -447,9 +448,11 @@ static MmFilter **mm_filters(CPU *c, uint32_t array, uint32_t count, MmFilter **
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t pair = R32(array + 4u * i);
         if (pair) {
-            uint32_t k = R32(pair), v = R32(pair + 4u);
-            items[i].key = k ? (const char *)rt_span(c, k, rt_string_length(c, k)) : "";
-            items[i].value = v ? (const char *)rt_span(c, v, rt_string_length(c, v)) : "";
+            const char *raw = rt_span(c, pair, 512);
+            if (!memchr(raw, 0, 256) || !memchr(raw + 256, 0, 256))
+                fail(c, "Steam: MatchMakingKeyValuePair_t is not NUL-terminated%s%s", "", "");
+            items[i].key = raw;
+            items[i].value = raw + 256;
         } else items[i].key = items[i].value = "";
         ptrs[i] = &items[i];
     }

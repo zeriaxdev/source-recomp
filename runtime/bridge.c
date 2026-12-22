@@ -5,6 +5,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <limits.h>
+#include <stdio.h>
 #include <mach-o/dyld.h>
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -24,6 +25,7 @@ uint32_t rt_dynamic_import(const char *name) {
         dynamic_names = grown;
         dynamic_names[dynamic_count++] = copy;
     }
+    if (getenv("P2_DYNAMIC_TRACE")) fprintf(stderr, "[dyn] %u %s\n", index, name);
     pthread_mutex_unlock(&lock);
     return RT_DYNAMIC_IMPORT_BASE + index * RT_DYNAMIC_IMPORT_STRIDE;
 }

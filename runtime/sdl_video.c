@@ -873,8 +873,16 @@ static int sdl_video(CPU *c, const char *name) {
         SDL_Window *w = WINDOW(0);
         uint32_t before = w ? SDL_GetWindowFlags(w) : 0;
         int was_fullscreen = (before & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP)) != 0;
-        r = (uint32_t)SDL_SetWindowFullscreen(w, rt_arg32(c, 1));
-        fprintf(stderr, "[sdl] SetWindowFullscreen(0x%x) = %d\n", rt_arg32(c, 1), (int)r);
+        uint32_t flags = rt_arg32(c, 1);
+        // Sur macOS le plein écran exclusif (SDL_WINDOW_FULLSCREEN) bascule
+        // l'écran dans un mode 1x : curseur système minuscule, coordonnées
+        // souris décalées et Cmd-Tab bloqué. Le plein écran bureau couvre le
+        // même écran dans le mode Retina courant (échelle 2, surface native
+        // 3xxx pixels) : on l'utilise pour toute demande de plein écran.
+        if (!display_scale_forced && (flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP)))
+            flags = SDL_WINDOW_FULLSCREEN_DESKTOP;
+        r = (uint32_t)SDL_SetWindowFullscreen(w, flags);
+        fprintf(stderr, "[sdl] SetWindowFullscreen(0x%x -> 0x%x) = %d\n", rt_arg32(c, 1), flags, (int)r);
         if (!r) sync_fullscreen_scale(w, was_fullscreen);
         log_geometry(w, "plein écran");
     }

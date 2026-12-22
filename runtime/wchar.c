@@ -18,6 +18,7 @@
 // SHIMS: towlower towupper iswalnum iswalpha iswblank iswcntrl iswdigit iswgraph iswlower
 // SHIMS: iswprint iswpunct iswspace iswupper iswxdigit
 // SHIMS: wcstombs mbstowcs wcrtomb mbrtowc mbsrtowcs mbsnrtowcs wcsnrtombs wctob btowc
+// SHIMS: wcsdup
 #include "rt_locale.h"
 #include <errno.h>
 #include <stdlib.h>
@@ -165,6 +166,12 @@ static int wchar_shim(CPU *c, const char *name) {
     uint32_t a = 0, b = 0, n = 0;
     if (!strncmp(name, "wcs", 3) || !strncmp(name, "wmem", 4) || !strncmp(name, "__wcs", 5)) { a = rt_arg32(c, 0); b = rt_arg32(c, 1); }
     if (!strcmp(name, "wcslen")) c->eax = wlen(c, a);
+    else if (!strcmp(name, "wcsdup")) {
+        n = wlen(c, a) + 1;
+        c->eax = rt_alloc(n * 4);
+        if (!c->eax) rt_set_errno(c, 12);
+        else memcpy(GPTR(c->eax), GPTR(a), (size_t)n * 4);
+    }
     else if (!strcmp(name, "wcscpy")) {
         n = wlen(c, b) + 1;
         memmove(wspan(c, a, n, 1), GPTR(b), (size_t)n * 4); c->eax = a;

@@ -31,6 +31,7 @@
 // SHIMS: SteamAPI_RegisterCallback SteamAPI_UnregisterCallback SteamAPI_RegisterCallResult SteamAPI_UnregisterCallResult
 // SHIMS: SteamAPI_GetHSteamPipe SteamAPI_GetHSteamUser SteamAPI_SetTryCatchCallbacks SteamAPI_GetSteamInstallPath
 // SHIMS: SteamAPI_UseBreakpadCrashHandler SteamAPI_SetMiniDumpComment SteamAPI_WriteMiniDump
+// SHIMS: SteamAPI_ReleaseCurrentThreadMemory SteamAPI_Init SteamAPI_IsSteamRunning
 // SHIMS: SteamInternal_ContextInit SteamInternal_CreateInterface SteamInternal_FindOrCreateUserInterface
 // SHIMS: SteamInternal_FindOrCreateGameServerInterface SteamInternal_GameServer_Init
 // SHIMS: SteamGameServer_Shutdown SteamGameServer_RunCallbacks SteamGameServer_GetHSteamPipe
@@ -276,7 +277,14 @@ static uint32_t build_vtable(CPU *c, size_t i) {
         rt_trap(c, c->eip, "Steam: out of memory");
     uint32_t *vtable = interface_vtable(i);
     if (*vtable) return *vtable;
-    uint32_t slots = interface_slots(i), table = rt_alloc(slots * 4);
+    uint32_t slots = interface_slots(i);
+    // ISteamGameServer ends with two STEAM_PRIVATE_API methods that have no flat
+    // wrapper (slot 42 SetMasterServerHeartbeatInterval_DEPRECATED, slot 43
+    // ForceMasterServerHeartbeat_DEPRECATED; Left 4 Dead 2's engine calls the
+    // latter). The generated count covers flat wrappers only: two slots are added.
+    const char *version = interface_version(i);
+    if (!strcmp(version, "SteamGameServer014") || !strcmp(version, "SteamGameServer015")) slots += 2;
+    uint32_t table = rt_alloc(slots * 4);
     if (!table) rt_trap(c, c->eip, "Steam: guest vtable allocation failed");
     for (uint32_t s = 0; s < slots; ++s) {
         char name[160];
@@ -483,6 +491,64 @@ static int virtual_bridge(CPU *c, const char *name, uint32_t table, long iface) 
         #undef Q
         #undef S
         #undef F
+        return 1;
+    }
+    if ((!strncmp(name, "SteamGameServer014::slot", 24) || !strncmp(name, "SteamGameServer015::slot", 24)) &&
+        sscanf(name + 24, "%u", &slot) == 1 && (slot == 42 || slot == 43)) {
+        // STEAM_PRIVATE_API methods without flat wrapper (see build_vtable):
+        // 42 SetMasterServerHeartbeatInterval_DEPRECATED(int), 43 ForceMasterServerHeartbeat_DEPRECATED().
+        uint32_t object = R32(c->esp + 4), a = c->esp + 8;
+        void *host = object && R32(object) == table ? steam_proxy_host(object) : NULL;
+        if (!host) fail(c, "Steam: %s called on an object that is not a %s proxy", name, interface_version((size_t)iface));
+        void **methods = *(void ***)host;
+        if (slot == 42) { typedef void (*T)(void *, int32_t); ((T)methods[42])(host, (int32_t)R32(a)); }
+        else { typedef void (*T)(void *); ((T)methods[43])(host); }
+        return 1;
+    }
+    if (!strcmp(name, "SteamMatchMakingServers002::PingServer")) {
+        // (uint32 unIP, uint16 usPort, ISteamMatchmakingPingResponse *response):
+        // Left 4 Dead 2's server browser calls it during the loading screen. Bring-up stub:
+        // returns a query handle without pinging (the response object is not called).
+        static uint32_t next_query = 0x5151;
+        c->eax = next_query++;
+        return 1;
+    }
+    if (sscanf(name, "SteamNetworking006::slot%u", &slot) == 1 && slot == 8) {
+        // CreateListenSocket(int nVirtualP2PPort, SteamIPAddress_t nIP, uint16 nPort, bool bAllowUseOfPacketRelay):
+        // absent from the generated table because of the by-value SteamIPAddress_t (20 bytes, SDK 1.53a).
+        // Left 4 Dead 2 calls it while setting up P2P networking (engine.so 0x12d7c8e7).
+        uint32_t object = R32(c->esp + 4), a = c->esp + 8;
+        void *host = object && R32(object) == table ? steam_proxy_host(object) : NULL;
+        if (!host) fail(c, "Steam: %s called on an object that is not a %s proxy", name, interface_version((size_t)iface));
+        typedef struct __attribute__((packed)) { uint64_t ip0, ip1; int32_t type; } SteamIPAddress_t;
+        SteamIPAddress_t ip; memcpy(&ip, rt_span(c, a + 4, 20), 20);
+        uint16_t port = (uint16_t)(R8(a + 24) | (R8(a + 25) << 8));
+        typedef uint32_t (*T)(void *, int32_t, SteamIPAddress_t, uint16_t, bool);
+        void *fn = (*(void ***)host)[8];
+        c->eax = ((T)fn)(host, (int32_t)R32(a), ip, port, R8(a + 28) != 0);
+        return 1;
+    }
+    if (sscanf(name, "STEAMTIMELINE_INTERFACE_V001::slot%u", &slot) == 1 && slot <= 3) {
+        // ISteamTimeline001 (first Timeline ABI, 2024) asked by Left 4 Dead 2's
+        // guest libsteam_api.so through SteamInternal_FindOrCreateUserInterface:
+        // no flat function in the SDK 1.53a dylib, the object comes from Steam client.
+        // 0 SetTimelineStateDescription(const char *, float), 1 ClearTimelineStateDescription(float),
+        // 2 AddTimelineEvent(title, description, icon, priority, start, duration, clip),
+        // 3 SetTimelineGameMode(uint32).
+        uint32_t object = R32(c->esp + 4), a = c->esp + 8;
+        void *host = object && R32(object) == table ? steam_proxy_host(object) : NULL;
+        if (!host) fail(c, "Steam: %s called on an object that is not a %s proxy", name, interface_version((size_t)iface));
+        void *fn = (*(void ***)host)[slot];
+        #define TF(o) ({ uint32_t bits_ = R32(a + (o)); float f_; memcpy(&f_, &bits_, 4); f_; })
+        if (slot == 3) { typedef void (*T)(void *, uint32_t); ((T)fn)(host, R32(a)); }
+        else if (slot == 0) { typedef void (*T)(void *, const char *, float); ((T)fn)(host, steam_in_string(c, R32(a)), TF(4)); }
+        else if (slot == 1) { typedef void (*T)(void *, float); ((T)fn)(host, TF(0)); }
+        else {
+            typedef void (*T)(void *, const char *, const char *, const char *, uint32_t, float, float, uint32_t);
+            ((T)fn)(host, steam_in_string(c, R32(a)), steam_in_string(c, R32(a + 4)), steam_in_string(c, R32(a + 8)),
+                    R32(a + 12), TF(16), TF(20), R32(a + 24));
+        }
+        #undef TF
         return 1;
     }
     if (sscanf(name, "SteamGameCoordinator001::slot%u", &slot) != 1 || slot > 2) return 0;
@@ -916,6 +982,13 @@ static int steam_shim(CPU *c, const char *name) {
         FLAT(void (*)(void), "SteamGameServer_Shutdown")();
     } else if (!strcmp(name, "SteamAPI_SetTryCatchCallbacks")) {
         FLAT(void (*)(bool), "SteamAPI_SetTryCatchCallbacks")(R8(c->esp + 4) != 0);
+    } else if (!strcmp(name, "SteamAPI_ReleaseCurrentThreadMemory")) {
+        FLAT(void (*)(void), "SteamAPI_ReleaseCurrentThreadMemory")();
+    } else if (!strcmp(name, "SteamAPI_Init")) {
+        // Références internes du libsteam_api.so invité : forwarding plat, comme SteamAPI_InitSafe.
+        c->eax = FLAT(bool (*)(void), "SteamAPI_Init")();
+    } else if (!strcmp(name, "SteamAPI_IsSteamRunning")) {
+        c->eax = FLAT(bool (*)(void), "SteamAPI_IsSteamRunning")();
     } else if (!strcmp(name, "SteamAPI_GetSteamInstallPath")) {
         c->eax = steam_guest_string(c, FLAT(const char *(*)(void), "SteamAPI_GetSteamInstallPath")());
     } else if (!strcmp(name, "SteamAPI_UseBreakpadCrashHandler")) {

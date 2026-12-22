@@ -10,11 +10,13 @@
 // SHIMS: pathconf faccessat futimes utimes flock __xmknod setvbuf ungetc getwc ungetwc
 // SHIMS: putwc putchar writev ioctl fcntl fcntl64
 // SHIMS: __assert_fail ctermid isatty setbuf freopen64 shm_open
+// SHIMS: fchmodat truncate64 utimensat sendfile64 fnmatch
 #include "posix.h"
 int rt_trace_files(const char *path);   // libc.c
 #include "modules.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <stdlib.h>
 #include <sys/file.h>
 #include <sys/mman.h>
@@ -660,6 +662,74 @@ static int posix_shim(CPU *c, const char *name) {
         int result = fputc((int32_t)arg(c, 0), rt_stream_file(c, rt_standard_stream(1)));
         if (result == EOF) rt_save_errno(c);
         c->eax = (uint32_t)result;
+    } else if (!strcmp(name, "truncate64")) {
+        const char *path = string(c, arg(c, 0));
+        off_t length = (off_t)((uint64_t)arg(c, 1) | ((uint64_t)arg(c, 2) << 32));
+        finish(c, copy_up(path, a) ? -1 : truncate(a, length));
+    } else if (!strcmp(name, "fchmodat")) {
+        int dirfd = (int32_t)arg(c, 0); const char *path = string(c, arg(c, 1));
+        uint32_t mode = arg(c, 2), flags = arg(c, 3);
+        if (flags & ~0x300u) { fail(c, 22); return 1; }
+        int native = flags & 0x100 ? AT_SYMLINK_NOFOLLOW : 0;
+        int result;
+        if (dirfd == -100 || path[0] == '/')
+            result = copy_up(path, a) ? -1 : fchmodat(AT_FDCWD, a, (mode_t)mode, native);
+        else result = fchmodat(dirfd, path, (mode_t)mode, native);
+        finish(c, result);
+    } else if (!strcmp(name, "utimensat")) {
+        int dirfd = (int32_t)arg(c, 0);
+        const char *path = arg(c, 1) ? string(c, arg(c, 1)) : NULL;
+        uint32_t times = arg(c, 2); int flags = (int32_t)arg(c, 3);
+        struct timespec ts[2], *pointer = NULL;
+        if (times) {
+            // struct timespec i386 : tv_sec 4 octets, tv_nsec 4 octets.
+            rt_span(c, times, 16);
+            for (int i = 0; i < 2; ++i) {
+                ts[i].tv_sec = (time_t)(int32_t)R32(times + 8 * i);
+                ts[i].tv_nsec = (long)(int32_t)R32(times + 8 * i + 4);
+            }
+            pointer = ts;
+        }
+        if (flags & ~0x1100) { fail(c, 22); return 1; }
+        int native = flags & 0x100 ? AT_SYMLINK_NOFOLLOW : 0;
+        int result;
+        if (!path) result = futimens(dirfd, pointer);
+        else if (dirfd == -100 || path[0] == '/') {
+            int prepared = times ? copy_up(path, a) : (keep(a, rt_read_path(path)) ? -1 : 0);
+            result = prepared ? -1 : utimensat(AT_FDCWD, a, pointer, native);
+        } else result = utimensat(dirfd, path, pointer, native);
+        finish(c, result);
+    } else if (!strcmp(name, "sendfile64")) {
+        int out_fd = (int32_t)arg(c, 0), in_fd = (int32_t)arg(c, 1);
+        uint32_t offset_ptr = arg(c, 2);
+        uint64_t remaining = (uint64_t)arg(c, 3) | ((uint64_t)arg(c, 4) << 32);
+        off_t offset = offset_ptr ? (off_t)((uint64_t)R32(offset_ptr) | ((uint64_t)R32(offset_ptr + 4) << 32)) : 0;
+        uint64_t total = 0; int error = 0; char buffer[65536];
+        while (remaining) {
+            size_t want = remaining > sizeof(buffer) ? sizeof(buffer) : (size_t)remaining;
+            ssize_t got = offset_ptr ? pread(in_fd, buffer, want, offset + (off_t)total) : read(in_fd, buffer, want);
+            if (got < 0) { if (errno == EINTR) continue; error = errno; break; }
+            if (got == 0) break;
+            ssize_t put = 0;
+            while (put < got) {
+                ssize_t n = write(out_fd, buffer + put, (size_t)(got - put));
+                if (n < 0) { if (errno == EINTR) continue; error = errno; break; }
+                put += n;
+            }
+            if (error) break;
+            total += (uint64_t)got; remaining -= (uint64_t)got;
+        }
+        if (offset_ptr) {
+            uint64_t off = (uint64_t)(offset + (off_t)total);
+            W32(offset_ptr, (uint32_t)off); W32(offset_ptr + 4, (uint32_t)(off >> 32));
+        }
+        c->eax = (uint32_t)total;
+        if (error && !total) { errno = error; rt_save_errno(c); c->eax = UINT32_MAX; }
+    } else if (!strcmp(name, "fnmatch")) {
+        const char *pattern = string(c, arg(c, 0)), *text = string(c, arg(c, 1));
+        int flags = (int32_t)arg(c, 2);
+        // Linux et Darwin partagent les drapeaux FNM_PATHNAME/NOESCAPE/PERIOD/LEADING_DIR/CASEFOLD.
+        finish(c, fnmatch(pattern, text, flags));
     } else return 0;
     return 1;
 }

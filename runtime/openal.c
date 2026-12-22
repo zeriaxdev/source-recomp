@@ -4,6 +4,8 @@
 // SHIMS: alSourceQueueBuffers alSourceUnqueueBuffers alGetError alGetEnumValue alGetProcAddress
 // SHIMS: alcOpenDevice alcCloseDevice alcCreateContext alcDestroyContext
 // SHIMS: alcMakeContextCurrent alcGetCurrentContext alcGetContextsDevice
+// SHIMS: alcGetError alcGetIntegerv alcCaptureOpenDevice alcCaptureCloseDevice
+// SHIMS: alcCaptureStart alcCaptureStop alcCaptureSamples
 //
 // AL object names (ALuint) and enums are plain integers shared by the guest and
 // the host. ALCdevice*/ALCcontext* are host pointers: they cross the ABI as
@@ -18,6 +20,7 @@
 
 #define KIND_DEVICE 0x414c4344u   // 'ALCD'
 #define KIND_CONTEXT 0x414c4358u  // 'ALCX'
+#define KIND_CAPTURE 0x414c4343u  // 'ALCC' : device returned by alcCaptureOpenDevice
 #define MAX_NAMES 4096            // objects per alGen/alDelete call
 
 static const char *const bridged[] = {
@@ -26,6 +29,8 @@ static const char *const bridged[] = {
     "alSourceQueueBuffers", "alSourceUnqueueBuffers", "alGetError", "alGetEnumValue", "alGetProcAddress",
     "alcOpenDevice", "alcCloseDevice", "alcCreateContext", "alcDestroyContext",
     "alcMakeContextCurrent", "alcGetCurrentContext", "alcGetContextsDevice",
+    "alcGetError", "alcGetIntegerv", "alcCaptureOpenDevice", "alcCaptureCloseDevice",
+    "alcCaptureStart", "alcCaptureStop", "alcCaptureSamples",
 };
 
 // Names read from / written to a guest ALuint array of n entries. A negative
@@ -150,6 +155,48 @@ static int openal_shim(CPU *c, const char *name) {
         ALCcontext *context = rt_handle_get(rt_arg32(c, 0), KIND_CONTEXT);
         ALCdevice *device = context ? alcGetContextsDevice(context) : NULL;
         c->eax = device ? rt_handle_find(device, KIND_DEVICE) : 0;
+    } else if (!strcmp(name, "alcGetError")) {
+        uint32_t handle = rt_arg32(c, 0);
+        ALCdevice *device = handle ? rt_handle_get(handle, KIND_DEVICE) : NULL;
+        c->eax = (uint32_t)alcGetError(device);
+    } else if (!strcmp(name, "alcGetIntegerv")) {
+        uint32_t handle = rt_arg32(c, 0), data = rt_arg32(c, 3);
+        ALCsizei size = (ALCsizei)rt_arg32(c, 2);
+        ALCdevice *device = handle ? rt_handle_get(handle, KIND_DEVICE) : NULL;
+        if (size < 0 || size > 64) { if (device) alcGetIntegerv(device, (ALCenum)rt_arg32(c, 1), size, NULL); }
+        else if (!size) alcGetIntegerv(device, (ALCenum)rt_arg32(c, 1), 0, NULL);
+        else {
+            ALCint *values = (ALCint *)rt_write_span(c, data, (uint64_t)size * 4);
+            alcGetIntegerv(device, (ALCenum)rt_arg32(c, 1), size, values);
+        }
+    } else if (!strcmp(name, "alcCaptureOpenDevice")) {
+        uint32_t device_name = rt_arg32(c, 0);
+        ALCdevice *device = alcCaptureOpenDevice(device_name ? rt_guest_cstr(c, device_name) : NULL,
+            (ALCuint)rt_arg32(c, 1), (ALCenum)rt_arg32(c, 2), (ALCsizei)rt_arg32(c, 3));
+        c->eax = device ? rt_handle_new(device, KIND_CAPTURE) : 0;
+        if (device && !c->eax) { alcCaptureCloseDevice(device); rt_trap(c, c->eip, "handle table full"); }
+    } else if (!strcmp(name, "alcCaptureCloseDevice")) {
+        uint32_t handle = rt_arg32(c, 0);
+        ALCdevice *device = rt_handle_get(handle, KIND_CAPTURE);
+        ALCboolean closed = device ? alcCaptureCloseDevice(device) : ALC_FALSE;
+        if (closed) rt_handle_free(handle, KIND_CAPTURE);
+        c->eax = closed ? 1 : 0;
+    } else if (!strcmp(name, "alcCaptureStart")) {
+        ALCdevice *device = rt_handle_get(rt_arg32(c, 0), KIND_CAPTURE);
+        if (device) alcCaptureStart(device);
+    } else if (!strcmp(name, "alcCaptureStop")) {
+        ALCdevice *device = rt_handle_get(rt_arg32(c, 0), KIND_CAPTURE);
+        if (device) alcCaptureStop(device);
+    } else if (!strcmp(name, "alcCaptureSamples")) {
+        uint32_t handle = rt_arg32(c, 0), buffer = rt_arg32(c, 1);
+        ALCsizei samples = (ALCsizei)rt_arg32(c, 2);
+        ALCdevice *device = rt_handle_get(handle, KIND_CAPTURE);
+        if (!device) { /* handle inconnu : rien à lire */ }
+        else if (samples < 0) alcCaptureSamples(device, NULL, samples);
+        else if (samples > 0) {
+            void *out = rt_write_span(c, buffer, (uint64_t)samples * 4);
+            alcCaptureSamples(device, out, samples);
+        } else alcCaptureSamples(device, NULL, 0);
     } else return 0;
     return 1;
 }

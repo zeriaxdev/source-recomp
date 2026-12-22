@@ -18,6 +18,10 @@ def plan(config, tool=None):
     game = games.profile(config)
     root = Path(config['linux_root'])
     paths = [p for d in game['lib_dirs'] for p in sorted((root / d).glob('*.so'))]
+    # Server-only duplicates of the engine modules (engine_srv.so, ...) that the
+    # Source 1 depots ship next to the client ones (Left 4 Dead 2): the client
+    # never loads them, so they are not prepared.
+    paths = [p for p in paths if not p.name.endswith('_srv.so')]
     # Game libraries that ship in the data depot, not the Linux one (Portal Stories: Mel).
     if game.get('game_lib_dirs'):
         paths += [p for d in game['game_lib_dirs'] for p in sorted((Path(config['game_root']) / d).glob('*.so'))]

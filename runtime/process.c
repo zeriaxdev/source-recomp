@@ -6,6 +6,7 @@
 // SHIMS: setenv getpid getuid getpwuid gethostname getrusage getloadavg kill wait waitpid
 // SHIMS: geteuid getgid getegid getlogin_r
 // SHIMS: fork execvp popen pclose system _exit exit alarm uuid_generate mallinfo mount
+// SHIMS: execlp unsetenv get_nprocs
 #include "posix.h"
 #include "modules.h"
 #include <TargetConditionals.h>
@@ -318,6 +319,28 @@ static int process_shim(CPU *c, const char *name) {
     } else if (!strcmp(name, "mount")) {
         if (geteuid()) { rt_fail(c, RT_EPERM); return 1; } // sans CAP_SYS_ADMIN
         rt_trap(c, c->eip, "mount as root is not supported");
+    } else if (!strcmp(name, "unsetenv")) {
+        uint32_t key = rt_arg32(c, 0);
+        const char *k = key ? rt_guest_cstr(c, key) : NULL;
+        if (!k || !*k || strchr(k, '=')) { rt_fail(c, RT_EINVAL); return 1; }
+        if (unsetenv(k)) { rt_finish(c, -1); return 1; }
+        if (rt_environ_sync()) { rt_fail(c, RT_ENOMEM); return 1; }
+        c->eax = 0;
+    } else if (!strcmp(name, "get_nprocs")) {
+        c->eax = rt_guest_cpu_count();
+    } else if (!strcmp(name, "execlp")) {
+        const char *file = rt_guest_cstr(c, rt_arg32(c, 0));
+        char *argv[65]; size_t count = 0;
+        for (uint32_t i = 1; i <= 64; ++i) {
+            uint32_t pointer = rt_arg32(c, i);
+            if (!pointer) break;
+            argv[count++] = (char *)rt_guest_cstr(c, pointer);
+        }
+        if (count == 64) { rt_fail(c, RT_E2BIG); return 1; }
+        argv[count] = NULL;
+        execvp(file, argv);
+        int error = errno; errno = error;
+        rt_finish(c, -1);
     } else return 0;
     return 1;
 }

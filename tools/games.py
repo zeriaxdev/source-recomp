@@ -163,6 +163,36 @@ GAMES = {
         ios_app='PortalStoriesMel.app',
         ios_data=('bin', 'platform', 'portal2', 'portal2_dlc2', 'portal_stories'),
     ),
+    # Left 4 Dead 2 (Steam app 550, data depot 551, Linux depot 554): the Source 1
+    # (2013 generation) Linux build: hl2_linux launcher, bin/*.so and the game's own
+    # client.so, server.so, matchmaking.so under left4dead2/bin. Steamworks: SDK 1.53a
+    # interfaces, the same set as Portal 2 (docs/steam.md). Experimental target:
+    # see docs/l4d2.md.
+    'l4d2': dict(
+        program='hl2_linux',
+        lib_dirs=('bin', 'left4dead2/bin'),
+        system_libs=('libstdc++.so.6', 'libgcc_s.so.1'),
+        mod='left4dead2',
+        excluded=_COMMON_EXCLUDED | {'libcef.so', 'chromehtml.so', 'libfreetype2.so', 'shaderapiempty.so',
+                                     'shaderapidx9.so'},
+        roots='config/l4d2-roots.json',
+        steam_appid=550,
+        depot_id=554,
+        app_name='Left 4 Dead 2 Natif',
+        log_name='Left4Dead2Natif.log',
+        bundle_id='fr.kanapitsas.l4d2-native',
+        icon='left4dead2/resource/game.icns',
+        renderer=None,   # Metal when the Metal library (libd3d9 or libd3d9metal) is there, as for Portal 2
+        build_dir='build/l4d2',
+        binary='build/l4d2/l4d2-native',
+        executable='l4d2-native',
+        ios_dir='build/l4d2/ios',
+        ios=False,
+        ios_name='Left 4 Dead 2',
+        ios_executable='l4d2',
+        ios_app='Left4Dead2.app',
+        ios_data=('bin', 'platform', 'left4dead2'),
+    ),
 }
 
 

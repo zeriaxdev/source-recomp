@@ -2,9 +2,9 @@
 # One-shot setup and build: checks the tools, downloads Valve's macOS
 # libsteam_api.dylib (inside Steamworks.NET), writes config/local.json,
 # recompiles each game and creates its app in ~/Applications:
-# "Portal 2 Natif.app", "Half-Life 2 Natif.app", "Portal Natif.app" and/or
-# "Portal Stories Mel Natif.app" (the last three experimental: docs/hl2.md,
-# docs/portal1.md, docs/mel.md).
+# "Portal 2 Natif.app", "Half-Life 2 Natif.app", "Portal Natif.app",
+# "Portal Stories Mel Natif.app" and/or "Left 4 Dead 2 Natif.app" (the last four
+# experimental: docs/hl2.md, docs/portal1.md, docs/mel.md, docs/l4d2.md).
 # With --ios, also builds, signs and installs the iPhone app of each iOS-enabled
 # game (build/ios/device/Portal2.app, build/hl2/ios/device/HalfLife2.app,
 # build/portal1/ios/device/Portal.app).
@@ -18,11 +18,12 @@
 # the macOS one is otherwise taken prebuilt from the same bundle.
 # P2_NO_METAL=1 skips it: the game then uses OpenGL.
 #
-# usage: ./setup.sh [--game portal2|hl2|portal1|mel|all] [--ios] [--puzzle-maker]
+# usage: ./setup.sh [--game portal2|hl2|portal1|mel|l4d2|all] [--ios] [--puzzle-maker]
 #        ./setup.sh [--ios] ["/path/to/Portal 2" ["/path/to/depot_661"]]
 #        ./setup.sh --game hl2 ["/path/to/Half-Life 2" ["/path/to/depot_224"]]
 #        ./setup.sh --game portal1 ["/path/to/Portal" ["/path/to/depot_404"]]
 #        ./setup.sh --game mel ["/path/to/Portal Stories Mel" ["/path/to/depot_317404"]]
+#        ./setup.sh --game l4d2 ["/path/to/Left 4 Dead 2" ["/path/to/depot_554"]]
 #        ./setup.sh --detect [--game ...]   prints the games it would build, changes nothing
 #
 # Without --game, every game found on this Mac is built: the ones already in
@@ -69,7 +70,7 @@ while [ $# -gt 0 ]; do
         --ios) IOS=1 ;;
         --detect) DETECT=1 ;;
         --puzzle-maker) PUZZLE_MAKER=1 ;;
-        --game) [ $# -gt 0 ] || { echo "--game needs a value: portal2, hl2, portal1, mel or all" >&2; exit 2; }
+        --game) [ $# -gt 0 ] || { echo "--game needs a value: portal2, hl2, portal1, mel, l4d2 or all" >&2; exit 2; }
                 GAME_OPT="$1"; shift ;;
         --game=*) GAME_OPT="${a#--game=}" ;;
         -h|--help) awk 'NR > 1 && !/^#/ {exit} NR > 1 {sub(/^# ?/, ""); print}' "$0"; exit 0 ;;  # leading comment block
@@ -81,17 +82,17 @@ GIVEN_GAME="${ARGS[0]:-}"
 GIVEN_LINUX="${ARGS[1]:-}"
 [ ${#ARGS[@]} -le 2 ] || { echo "too many arguments: at most the game folder and the Linux binaries folder" >&2; exit 2; }
 case "$GAME_OPT" in
-    ""|portal2|hl2|portal1|mel|all) ;;
-    *) echo "unknown game $GAME_OPT: use --game portal2, hl2, portal1, mel or all" >&2; exit 2 ;;
+    ""|portal2|hl2|portal1|mel|l4d2|all) ;;
+    *) echo "unknown game $GAME_OPT: use --game portal2, hl2, portal1, mel, l4d2 or all" >&2; exit 2 ;;
 esac
 case "$PUZZLE_MAKER$GAME_OPT" in
-    1hl2|1portal1|1mel) echo "--puzzle-maker is for Portal 2: drop it or the --game $GAME_OPT" >&2; exit 2 ;;
+    1hl2|1portal1|1mel|1l4d2) echo "--puzzle-maker is for Portal 2: drop it or the --game $GAME_OPT" >&2; exit 2 ;;
 esac
-if [ "$IOS" = 1 ] && [ "$GAME_OPT" = mel ]; then
-    echo "--ios is not yet supported for Portal Stories: Mel (macOS only)" >&2; exit 2
+if [ "$IOS" = 1 ] && { [ "$GAME_OPT" = mel ] || [ "$GAME_OPT" = l4d2 ]; }; then
+    echo "--ios is not yet supported for Portal Stories: Mel or Left 4 Dead 2 (macOS only)" >&2; exit 2
 fi
 if [ "$GAME_OPT" = all ] && [ -n "$GIVEN_GAME" ]; then
-    echo "paths are for one game: use --game portal2, --game hl2, --game portal1 or --game mel with them" >&2; exit 2
+    echo "paths are for one game: use --game portal2, --game hl2, --game portal1, --game mel or --game l4d2 with them" >&2; exit 2
 fi
 
 # Per game: title, Steam app and depots (tools/games.py), and the
@@ -115,6 +116,10 @@ game_info() {  # game id -> TITLE APPID LINUX_DEPOT LINUX_MANIFEST STEAMWORKS_* 
     mel)
         TITLE="Portal Stories Mel"; APPID=317400; LINUX_DEPOT=317404
         STEAMWORKS_VERSION=20.1.0
+        STEAMWORKS_SHA256="3be79e6bdf53c86210267bf39f46362bb839130896006aec26364c5efc37e314" ;;
+    l4d2)
+        TITLE="Left 4 Dead 2"; APPID=550; LINUX_DEPOT=554
+        STEAMWORKS_VERSION=20.1.0   # SDK 1.53a: the same interface set as Portal 2 (docs/steam.md)
         STEAMWORKS_SHA256="3be79e6bdf53c86210267bf39f46362bb839130896006aec26364c5efc37e314" ;;
     esac
     APP_NAME="$TITLE Natif"
@@ -214,6 +219,7 @@ unescape_path() {
 if [ -z "$GAME_OPT" ] && [ -n "$GIVEN_GAME" ]; then
     if [ -d "$GIVEN_GAME/hl2_complete" ]; then GAME_OPT=hl2
     elif [ -d "$GIVEN_GAME/portal_stories" ]; then GAME_OPT=mel
+    elif [ -d "$GIVEN_GAME/left4dead2/scripts" ]; then GAME_OPT=l4d2
     elif [ -d "$GIVEN_GAME/portal" ] && [ -d "$GIVEN_GAME/platform" ]; then GAME_OPT=portal1
     else GAME_OPT=portal2
     fi
@@ -312,7 +318,7 @@ locate() {  # game id [game folder [Linux folder]] -> FOUND_GAME FOUND_LINUX (em
                     && { FOUND_LINUX="$c"; break; }
             done
         fi
-    else   # mel: Steam install or data depot 317401, Linux binaries from depot 317404
+    elif [ "$1" = mel ]; then   # mel: Steam install or data depot 317401, Linux binaries from depot 317404
         if [ -z "$FOUND_GAME" ]; then
             for c in "$(mel_source_dir "$(config_game_root mel)")" "$STEAM_SUPPORT/steamapps/common/Portal Stories Mel" "$(find_depot 317400 317401)"; do
                 [ -n "$c" ] && [ -f "$c/portal_stories/gameinfo.txt" ] && [ -f "$c/portal_stories/bin/server.so" ] \
@@ -322,6 +328,20 @@ locate() {  # game id [game folder [Linux folder]] -> FOUND_GAME FOUND_LINUX (em
         if [ -z "$FOUND_LINUX" ]; then
             for c in "$(config_get mel linux_root)" "$(find_depot 317400 317404)"; do
                 [ -n "$c" ] && [ -f "$c/portal2_linux" ] && [ -f "$c/bin/engine.so" ] && [ -f "$c/bin/shaderapivk.so" ] \
+                    && { FOUND_LINUX="$c"; break; }
+            done
+        fi
+    else   # l4d2: Steam install or data depot 551, Linux binaries from depot 554
+        if [ -z "$FOUND_GAME" ]; then
+            for c in "$(config_get l4d2 game_root)" "$STEAM_SUPPORT/steamapps/common/Left 4 Dead 2" "$(find_depot 550 551)"; do
+                [ -n "$c" ] && [ -f "$c/left4dead2/gameinfo.txt" ] && [ -f "$c/left4dead2/pak01_dir.vpk" ] \
+                    && { FOUND_GAME="$c"; break; }
+            done
+        fi
+        if [ -z "$FOUND_LINUX" ]; then
+            for c in "$(config_get l4d2 linux_root)" "$(find_depot 550 554)"; do
+                [ -n "$c" ] && [ -f "$c/hl2_linux" ] && [ -f "$c/bin/engine.so" ] \
+                    && [ -f "$c/left4dead2/bin/server.so" ] && [ -f "$c/bin/shaderapivk.so" ] \
                     && { FOUND_LINUX="$c"; break; }
             done
         fi
@@ -397,6 +417,22 @@ check_game() {  # game id -> dies unless FOUND_GAME and FOUND_LINUX are that gam
         for f in mssmp3.asi binkawin.asi mssmixer.mix; do
             [ -f "$FOUND_LINUX/bin/linux32/$f" ] || warn "$FOUND_LINUX/bin/linux32/$f is missing: some audio may be silent"
         done
+    elif [ "$1" = l4d2 ]; then
+        [ -n "$FOUND_GAME" ] || die "Left 4 Dead 2 data not found. Install it with Steam (the version with left4dead2/ and platform/),
+  pass the game folder, or fetch it:
+  open steam://open/console, type: download_depot 550 551, wait for
+  'Depot download complete', then re-run."
+        [ -f "$FOUND_GAME/left4dead2/gameinfo.txt" ] && [ -f "$FOUND_GAME/left4dead2/pak01_dir.vpk" ] \
+            || die "$FOUND_GAME does not look like Left 4 Dead 2 (no left4dead2/gameinfo.txt or left4dead2/pak01_dir.vpk)"
+        [ -n "$FOUND_LINUX" ] || die "Left 4 Dead 2's Linux binaries not found. Fetch them with your Steam account:
+  open steam://open/console, type: download_depot 550 554   (about 516 MB), wait for
+  'Depot download complete', then re-run (or pass that folder as the second argument)."
+        [ -f "$FOUND_LINUX/hl2_linux" ] && [ -f "$FOUND_LINUX/bin/engine.so" ] \
+            && [ -f "$FOUND_LINUX/left4dead2/bin/server.so" ] && [ -f "$FOUND_LINUX/bin/shaderapivk.so" ] \
+            || die "$FOUND_LINUX does not look like depot 554 (needs hl2_linux, bin/engine.so, left4dead2/bin/server.so and bin/shaderapivk.so)"
+        for f in mssmp3.asi binkawin.asi mssmixer.mix; do
+            [ -f "$FOUND_LINUX/bin/linux32/$f" ] || warn "$FOUND_LINUX/bin/linux32/$f is missing: some audio may be silent"
+        done
     else   # mel
         [ -n "$FOUND_GAME" ] || die "Portal Stories: Mel data not found. Install Portal Stories: Mel with Steam,
   pass the game folder, or fetch it:
@@ -427,8 +463,8 @@ check_game() {  # game id -> dies unless FOUND_GAME and FOUND_LINUX are that gam
 # warning, unless it is the only one found (then the error says what to fetch).
 SELECTED=(); GAME_DIRS=(); LINUX_DIRS=(); SKIPPED=()
 case "$GAME_OPT" in
-    portal2|hl2|portal1|mel) WANTED=("$GAME_OPT") ;;
-    all) WANTED=(portal2 hl2 portal1 mel) ;;
+    portal2|hl2|portal1|mel|l4d2) WANTED=("$GAME_OPT") ;;
+    all) WANTED=(portal2 hl2 portal1 mel l4d2) ;;
     *) WANTED=() ;;
 esac
 if [ ${#WANTED[@]} -gt 0 ]; then
@@ -438,7 +474,7 @@ if [ ${#WANTED[@]} -gt 0 ]; then
         SELECTED+=("$id"); GAME_DIRS+=("$FOUND_GAME"); LINUX_DIRS+=("$FOUND_LINUX")
     done
 else
-    for id in portal2 hl2 portal1 mel; do
+    for id in portal2 hl2 portal1 mel l4d2; do
         locate "$id"
         if [ -n "$FOUND_GAME" ] && [ -n "$FOUND_LINUX" ] && { [ "$id" != portal2 ] || portal2_data_ready "$FOUND_GAME"; } \
             && { [ "$id" != mel ] || mel_shared_ready "$FOUND_GAME"; }; then
@@ -492,7 +528,7 @@ for i in "${!SELECTED[@]}"; do
     fi
 done
 for id in "${SELECTED[@]}"; do
-    [ "$id" = mel ] || IOS_SELECTED+=("$id")
+    case "$id" in mel|l4d2) ;; *) IOS_SELECTED+=("$id") ;; esac
 done
 if [ $DETECT = 1 ]; then
     if [ $IOS = 1 ] && [ ${#IOS_SELECTED[@]} -gt 0 ]; then
@@ -507,7 +543,7 @@ steam_dylib() {  # game id -> DYLIB, Valve's libsteam_api.dylib for that game
     game_info "$1"
     local default bundle sw got t d p rel
     DYLIB="$(config_get "$1" steam_api_dylib)"
-    if [ "$1" = portal2 ] || [ "$1" = mel ]; then
+    if [ "$1" = portal2 ] || [ "$1" = mel ] || [ "$1" = l4d2 ]; then
         default="$REPO/../work/downloads/steamworks/steam_api.bundle/Contents/MacOS/libsteam_api.dylib"
         bundle="$DEPS/steam_api.bundle"
     else
@@ -605,7 +641,7 @@ fetch_debian_i386() {
     SYSTEM_LIB_DIR="$dest"
 }
 for id in "${SELECTED[@]}"; do
-    if [ "$id" = mel ]; then
+    if [ "$id" = mel ] || [ "$id" = l4d2 ]; then
         fetch_debian_i386
         break
     fi

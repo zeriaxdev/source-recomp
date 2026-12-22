@@ -16,6 +16,9 @@
 // SHIMS: sqrt exp2f fmaxf fminf
 // SHIMS: exp exp2 expf floor floorf fmod fmodf frexp ldexp log log10 log10f logf modf
 // SHIMS: pow powf __pow_finite sin sinf sinh sinhf sincos sincosf sqrtf tan tanf tanh tanhf trunc
+// SHIMS: __acos_finite __acosf_finite __asin_finite __asinf_finite __atan2_finite __atan2f_finite
+// SHIMS: __exp_finite __expf_finite __log_finite __logf_finite __log10_finite __log10f_finite __powf_finite
+// SHIMS: frexpl
 #include "rt.h"
 #include <errno.h>
 #include <math.h>
@@ -68,6 +71,38 @@ static int rt_math_shim(CPU *c, const char *name) {
     else if (!strcmp(name, "pow")) { x = rt_arg_f64(c, 0); y = rt_arg_f64(c, 8); result = pow(x, y); check(c, result, x, y, 2, UFLOW); }
     else if (!strcmp(name, "powf")) { x = rt_arg_f32(c, 0); y = rt_arg_f32(c, 4); result = powf((float)x, (float)y); check(c, result, x, y, 2, UFLOW); }
     else if (!strcmp(name, "__pow_finite")) result = pow(rt_arg_f64(c, 0), rt_arg_f64(c, 8));
+    // Variantes _finite de glibc (Left 4 Dead 2, via ses modules Source 1) : même calcul, jamais d'errno.
+    else if (!strcmp(name, "__acos_finite")) result = acos(rt_arg_f64(c, 0));
+    else if (!strcmp(name, "__acosf_finite")) result = acosf(rt_arg_f32(c, 0));
+    else if (!strcmp(name, "__asin_finite")) result = asin(rt_arg_f64(c, 0));
+    else if (!strcmp(name, "__asinf_finite")) result = asinf(rt_arg_f32(c, 0));
+    else if (!strcmp(name, "__atan2_finite")) result = atan2(rt_arg_f64(c, 0), rt_arg_f64(c, 8));
+    else if (!strcmp(name, "__atan2f_finite")) result = atan2f(rt_arg_f32(c, 0), rt_arg_f32(c, 4));
+    else if (!strcmp(name, "__exp_finite")) result = exp(rt_arg_f64(c, 0));
+    else if (!strcmp(name, "__expf_finite")) result = expf(rt_arg_f32(c, 0));
+    else if (!strcmp(name, "__log_finite")) result = log(rt_arg_f64(c, 0));
+    else if (!strcmp(name, "__logf_finite")) result = logf(rt_arg_f32(c, 0));
+    else if (!strcmp(name, "__log10_finite")) result = log10(rt_arg_f64(c, 0));
+    else if (!strcmp(name, "__log10f_finite")) result = log10f(rt_arg_f32(c, 0));
+    else if (!strcmp(name, "__powf_finite")) result = powf(rt_arg_f32(c, 0), rt_arg_f32(c, 4));
+    else if (!strcmp(name, "frexpl")) {
+        // long double i386 (80 bits, 12 octets sur la pile) ; ST(0) du runtime est un double.
+        const uint8_t *raw = GPTR(c->esp + 4);
+        uint64_t mantissa; uint16_t sign_exp; int exponent = 0;
+        memcpy(&mantissa, raw, 8); memcpy(&sign_exp, raw + 8, 2);
+        int biased = sign_exp & 0x7fff;
+        if (biased == 0 && !mantissa) { result = 0; exponent = 0; }
+        else if (biased == 0x7fff) { result = mantissa ? (double)NAN : (sign_exp & 0x8000 ? -INFINITY : INFINITY); }
+        else {
+            if (biased == 0) { biased = 1; while (!(mantissa & (1ull << 63))) { mantissa <<= 1; --biased; } }
+            double magnitude = ldexp((double)(mantissa >> 11), biased - 16383 - 52);
+            result = frexp(sign_exp & 0x8000 ? -magnitude : magnitude, &exponent);
+        }
+        uint32_t out = R32(c->esp + 4 + 12);
+        W32(out, (uint32_t)exponent);
+        rt_return_st0(c, result);
+        return 1;
+    }
     else if (!strcmp(name, "fmaxf")) result = fmaxf(rt_arg_f32(c, 0), rt_arg_f32(c, 4));   // sans errno
     else if (!strcmp(name, "fminf")) result = fminf(rt_arg_f32(c, 0), rt_arg_f32(c, 4));
     else if (!strcmp(name, "ldexp")) {

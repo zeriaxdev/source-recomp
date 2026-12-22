@@ -44,7 +44,9 @@ class SetupScriptTests(unittest.TestCase):
                               (['--game', 'all', '/a'], 'paths are for one game'),
                               (['--game', 'hl2', '--puzzle-maker'], '--puzzle-maker is for Portal 2'),
                               (['--game', 'mel', '--puzzle-maker'], '--puzzle-maker is for Portal 2'),
+                              (['--game', 'l4d2', '--puzzle-maker'], '--puzzle-maker is for Portal 2'),
                               (['--game', 'mel', '--ios'], '--ios is not yet supported for Portal Stories: Mel'),
+                              (['--game', 'l4d2', '--ios'], '--ios is not yet supported for Portal Stories: Mel'),
                               (['/a', '/b', '/c'], 'too many arguments')):
             result = run_setup(*args)
             self.assertEqual(result.returncode, 2, args)
@@ -112,6 +114,15 @@ class GameDetectionTests(unittest.TestCase):
             self.touch(linux / 'portal2_linux', linux / 'bin/engine.so', linux / 'bin/shaderapivk.so')
         return game
 
+    def install_l4d2(self, depot=True):
+        game = self.steam / 'steamapps/common/Left 4 Dead 2'
+        self.touch(game / 'left4dead2/gameinfo.txt', game / 'left4dead2/pak01_dir.vpk', game / 'platform/x')
+        if depot:
+            linux = self.steam / 'steamapps/content/app_550/depot_554'
+            self.touch(linux / 'hl2_linux', linux / 'bin/engine.so', linux / 'left4dead2/bin/server.so',
+                       linux / 'bin/shaderapivk.so')
+        return game
+
     def detect(self, *args, config=None):
         if config is not None:
             (self.repo / 'config').mkdir(exist_ok=True)
@@ -168,11 +179,13 @@ class GameDetectionTests(unittest.TestCase):
         self.install_hl2()
         self.install_portal1()
         self.install_mel()
-        self.assert_builds(self.detect(), 'portal2 hl2 portal1 mel')
-        self.assert_builds(self.detect('--game', 'all'), 'portal2 hl2 portal1 mel')
+        self.install_l4d2()
+        self.assert_builds(self.detect(), 'portal2 hl2 portal1 mel l4d2')
+        self.assert_builds(self.detect('--game', 'all'), 'portal2 hl2 portal1 mel l4d2')
         self.assert_builds(self.detect('--game', 'hl2'), 'hl2')
         self.assert_builds(self.detect('--game', 'portal1'), 'portal1')
         self.assert_builds(self.detect('--game', 'mel'), 'mel')
+        self.assert_builds(self.detect('--game', 'l4d2'), 'l4d2')
 
     def test_mel_alone_is_built(self):
         self.install_mel()

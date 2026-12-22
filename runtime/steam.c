@@ -756,16 +756,37 @@ static int virtual_bridge(CPU *c, const char *name, uint32_t table, long iface) 
         c->eax = ok ? 1u : 0u;
         return 1;
     }
-    if (!strcmp(name, "SteamNetworking006::GetSocketInfo") || !strcmp(name, "SteamNetworking006::GetListenSocketInfo")) {
-        // bool Get{Socket,ListenSocket}Info(handle, SteamIPAddress_t *pIP, uint16 *pPort);
+    if (!strcmp(name, "SteamNetworking006::GetSocketInfo")) {
+        // bool GetSocketInfo(SNetSocket_t hSocket, CSteamID *pSteamIDRemote,
+        //   int *peSocketStatus, SteamIPAddress_t *punIPRemote, uint16 *punPortRemote);
+        // SDK 1.53a: five arguments (the old 3-arg form crashed on a bogus out pointer).
         uint32_t object = R32(c->esp + 4), a = c->esp + 8;
         void *host = object && R32(object) == table ? steam_proxy_host(object) : NULL;
         if (!host) fail(c, "Steam: %s called on an object that is not a %s proxy", name, interface_version((size_t)iface));
-        typedef struct __attribute__((packed)) { uint64_t ip0, ip1; int32_t type; } SteamIPAddress;
+        typedef struct __attribute__((packed)) { int32_t type; uint8_t ip[16]; } SteamIPAddress;
+        uint32_t g_id = R32(a + 4), g_status = R32(a + 8), g_ip = R32(a + 12), g_port = R32(a + 16);
+        uint64_t id = 0; int32_t status = 0; SteamIPAddress ip; memset(&ip, 0, sizeof(ip)); uint16_t port = 0;
+        typedef bool (*T)(void *, uint32_t, uint64_t *, int32_t *, SteamIPAddress *, uint16_t *);
+        bool ok = ((T)(*(void ***)host)[18])(host, R32(a), g_id ? &id : NULL, g_status ? &status : NULL,
+                                             g_ip ? &ip : NULL, g_port ? &port : NULL);
+        if (ok) {
+            if (g_id) memcpy(rt_write_span(c, g_id, 8), &id, 8);
+            if (g_status) memcpy(rt_write_span(c, g_status, 4), &status, 4);
+            if (g_ip) memcpy(rt_write_span(c, g_ip, 20), &ip, 20);
+            if (g_port) memcpy(rt_write_span(c, g_port, 2), &port, 2);
+        }
+        c->eax = ok ? 1u : 0u;
+        return 1;
+    }
+    if (!strcmp(name, "SteamNetworking006::GetListenSocketInfo")) {
+        // bool GetListenSocketInfo(SNetListenSocket_t hListenSocket, SteamIPAddress_t *pnIP, uint16 *pnPort);
+        uint32_t object = R32(c->esp + 4), a = c->esp + 8;
+        void *host = object && R32(object) == table ? steam_proxy_host(object) : NULL;
+        if (!host) fail(c, "Steam: %s called on an object that is not a %s proxy", name, interface_version((size_t)iface));
+        typedef struct __attribute__((packed)) { int32_t type; uint8_t ip[16]; } SteamIPAddress;
         SteamIPAddress ip; memset(&ip, 0, sizeof(ip)); uint16_t port = 0;
-        int listen = !strcmp(name, "SteamNetworking006::GetListenSocketInfo");
         typedef bool (*T)(void *, uint32_t, SteamIPAddress *, uint16_t *);
-        bool ok = ((T)(*(void ***)host)[listen ? 19 : 18])(host, R32(a), R32(a + 4) ? &ip : NULL, R32(a + 8) ? &port : NULL);
+        bool ok = ((T)(*(void ***)host)[19])(host, R32(a), R32(a + 4) ? &ip : NULL, R32(a + 8) ? &port : NULL);
         if (ok) {
             if (R32(a + 4)) memcpy(rt_write_span(c, R32(a + 4), 20), &ip, 20);
             if (R32(a + 8)) memcpy(rt_write_span(c, R32(a + 8), 2), &port, 2);

@@ -338,6 +338,205 @@ void *steam_proxy_host(uint32_t proxy) {
     return rt_handle_get(R32(proxy + 4), KIND_INTERFACE);
 }
 
+// ------------------------------------------- ISteamMatchmakingServers (server browser)
+// Guest C++ response objects (ISteamMatchmaking{Ping,Players,Rules,ServerList}Response):
+// the host Steam client only knows arm64 vtables, so each guest object gets a small
+// host object whose virtual methods trampoline back into the guest vtable slot through
+// rt_invoke (attached as a foreign thread when Steam calls from its own thread).
+#define KIND_HLIST 0x484c4953u   // 'HLIS' : HServerListRequest (host pointer) handle
+enum { MM_PING = 1, MM_PLAYERS, MM_RULES, MM_LIST };
+typedef struct MmResponse {
+    void **vtable;
+    uint32_t guest;      // guest response object (i386 pointer), 0 = none
+    int kind;
+} MmResponse;
+
+static CPU *mm_begin(void) { CPU *c = rt_foreign_thread_attach(); rt_guest_enter(); return c; }
+static void mm_end(CPU *c) { (void)c; rt_guest_leave(); }
+static void mm_send(CPU *c, MmResponse *r, unsigned slot, const uint32_t *args, size_t n) {
+    if (!r || !r->guest) return;
+    uint32_t vtable = R32(r->guest), fn = vtable ? R32(vtable + 4u * slot) : 0;
+    if (!fn) return;
+    uint32_t argv[10];
+    argv[0] = r->guest;
+    for (size_t i = 0; i < n; ++i) argv[i + 1] = args ? args[i] : 0;
+    rt_invoke(c, fn, argv, n + 1);
+}
+// gameserveritem_t: host arm64 layout (size 376, CSteamID aligned 8 at 368) vs
+// guest i386 layout (size 372, CSteamID aligned 4 at 364); every other field has
+// the same offset on both sides (see mm_ping_responded / GetServerDetails).
+static void mm_ping_responded(void *self, const void *server) {
+    MmResponse *r = self; CPU *c = mm_begin();
+    if (r->guest && server) {
+        // translated item in a fresh guest allocation so nested callbacks never alias
+        uint32_t item = rt_alloc(372);
+        if (item) {
+            const uint8_t *h = server; uint8_t *g = rt_write_span(c, item, 372);
+            memcpy(g, h, 364); memcpy(g + 364, h + 368, 8);
+            uint32_t args[1] = { item };
+            mm_send(c, r, 0, args, 1);
+            rt_free(item);
+        }
+    }
+    mm_end(c);
+}
+static void mm_ping_failed(void *self) { MmResponse *r = self; CPU *c = mm_begin(); mm_send(c, r, 1, NULL, 0); mm_end(c); }
+
+static void mm_players_add(void *self, const char *name, int score, float played) {
+    MmResponse *r = self; CPU *c = mm_begin();
+    if (r->guest) {
+        uint32_t args[3]; args[0] = steam_guest_string(c, name ? name : "");
+        memcpy(&args[1], &score, 4); memcpy(&args[2], &played, 4);
+        mm_send(c, r, 0, args, 3);
+    }
+    mm_end(c);
+}
+static void mm_players_failed(void *self) { MmResponse *r = self; CPU *c = mm_begin(); mm_send(c, r, 1, NULL, 0); mm_end(c); }
+static void mm_players_done(void *self) { MmResponse *r = self; CPU *c = mm_begin(); mm_send(c, r, 2, NULL, 0); mm_end(c); }
+
+static void mm_rules_responded(void *self, const char *rule, const char *value) {
+    MmResponse *r = self; CPU *c = mm_begin();
+    if (r->guest) {
+        uint32_t args[2] = { steam_guest_string(c, rule ? rule : ""), steam_guest_string(c, value ? value : "") };
+        mm_send(c, r, 0, args, 2);
+    }
+    mm_end(c);
+}
+static void mm_rules_failed(void *self) { MmResponse *r = self; CPU *c = mm_begin(); mm_send(c, r, 1, NULL, 0); mm_end(c); }
+static void mm_rules_done(void *self) { MmResponse *r = self; CPU *c = mm_begin(); mm_send(c, r, 2, NULL, 0); mm_end(c); }
+
+static void mm_list_responded(void *self, void *request, int index) {
+    MmResponse *r = self; CPU *c = mm_begin();
+    uint32_t args[2] = { rt_handle_find(request, KIND_HLIST), (uint32_t)index };
+    mm_send(c, r, 0, args, 2); mm_end(c);
+}
+static void mm_list_failed(void *self, void *request, int index) {
+    MmResponse *r = self; CPU *c = mm_begin();
+    uint32_t args[2] = { rt_handle_find(request, KIND_HLIST), (uint32_t)index };
+    mm_send(c, r, 1, args, 2); mm_end(c);
+}
+static void mm_list_done(void *self, void *request, int response) {
+    MmResponse *r = self; CPU *c = mm_begin();
+    uint32_t args[2] = { rt_handle_find(request, KIND_HLIST), (uint32_t)response };
+    mm_send(c, r, 2, args, 2); mm_end(c);
+}
+
+static void *const mm_vtable_ping[2] = {(void *)mm_ping_responded, (void *)mm_ping_failed};
+static void *const mm_vtable_players[3] = {(void *)mm_players_add, (void *)mm_players_failed, (void *)mm_players_done};
+static void *const mm_vtable_rules[3] = {(void *)mm_rules_responded, (void *)mm_rules_failed, (void *)mm_rules_done};
+static void *const mm_vtable_list[3] = {(void *)mm_list_responded, (void *)mm_list_failed, (void *)mm_list_done};
+
+// Host response object around a guest response pointer; 0 if guest pointer is null.
+static MmResponse *mm_response(uint32_t guest, int kind) {
+    MmResponse *r = calloc(1, sizeof(*r));
+    if (!r) return NULL;
+    r->guest = guest; r->kind = kind;
+    r->vtable = (void **)(kind == MM_PING ? mm_vtable_ping : kind == MM_PLAYERS ? mm_vtable_players
+                       : kind == MM_RULES ? mm_vtable_rules : mm_vtable_list);
+    return r;
+}
+
+// MatchMakingKeyValuePair_t ** filters (guest array of {const char *key, *value}) to
+// a host array of pointers to host pairs; strings stay the guest copies (mapped host memory).
+typedef struct { const char *key, *value; } MmFilter;
+static MmFilter **mm_filters(CPU *c, uint32_t array, uint32_t count, MmFilter **items_out) {
+    if (!array || !count) { *items_out = NULL; return NULL; }
+    MmFilter *items = calloc(count, sizeof(*items));
+    MmFilter **ptrs = calloc(count, sizeof(*ptrs));
+    if (!items || !ptrs) { free(items); free(ptrs); *items_out = NULL; return NULL; }
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t pair = R32(array + 4u * i);
+        if (pair) {
+            uint32_t k = R32(pair), v = R32(pair + 4u);
+            items[i].key = k ? (const char *)rt_span(c, k, rt_string_length(c, k)) : "";
+            items[i].value = v ? (const char *)rt_span(c, v, rt_string_length(c, v)) : "";
+        } else items[i].key = items[i].value = "";
+        ptrs[i] = &items[i];
+    }
+    *items_out = items;
+    return ptrs;
+}
+
+// Full ISteamMatchmakingServers002 dispatch (the generated table lacks the response-object
+// methods; the others are handled here too because HServerListRequest crosses as a handle).
+static int mm_servers_call(CPU *c, const char *name, uint32_t table, long iface) {
+    (void)iface;
+    if (strncmp(name, "SteamMatchMakingServers002::", 28)) return 0;
+    const char *method = name + 28;
+    uint32_t object = R32(c->esp + 4), a = c->esp + 8;
+    void *host = object && R32(object) == table ? steam_proxy_host(object) : NULL;
+    if (!host) { fail(c, "Steam: %s called on an object that is not a SteamMatchMakingServers002 proxy%s", name, ""); return 1; }
+    void **methods = *(void ***)host;
+    if (!strcmp(method, "PingServer") || !strcmp(method, "PlayerDetails") || !strcmp(method, "ServerRules")) {
+        uint32_t ip = R32(a), port = R32(a + 4) & 0xffffu, guest_response = R32(a + 8);
+        MmResponse *r = mm_response(guest_response, method[0] == 'P' && method[1] == 'i' ? MM_PING : method[0] == 'P' ? MM_PLAYERS : MM_RULES);
+        if (!r) { fail(c, "Steam: out of host memory%s%s", "", ""); return 1; }
+        unsigned slot = method[0] == 'S' ? 15u : (method[1] == 'i' ? 13u : 14u);
+        typedef int32_t (*Query)(void *, uint32_t, uint16_t, void *);
+        c->eax = (uint32_t)((Query)methods[slot])(host, ip, (uint16_t)port, r);
+        return 1;
+    }
+    if (!strcmp(method, "RequestLANServerList")) {
+        MmResponse *r = mm_response(R32(a + 4), MM_LIST);
+        if (!r) { fail(c, "Steam: out of host memory%s%s", "", ""); return 1; }
+        typedef void *(*Req)(void *, uint32_t, void *);
+        void *req = ((Req)methods[1])(host, R32(a), r);
+        c->eax = req ? rt_handle_new(req, KIND_HLIST) : 0;
+        return 1;
+    }
+    if (!strncmp(method, "Request", 7) && strstr(method, "ServerList")) {
+        // 0 internet, 2 friends, 3 favorites, 4 history, 5 spectator : (appid, filters, n, response)
+        unsigned slot = !strcmp(method, "RequestInternetServerList") ? 0u : !strcmp(method, "RequestFriendsServerList") ? 2u
+                     : !strcmp(method, "RequestFavoritesServerList") ? 3u : !strcmp(method, "RequestHistoryServerList") ? 4u : 5u;
+        MmFilter *items = NULL;
+        MmFilter **filters = mm_filters(c, R32(a + 4), R32(a + 8), &items);
+        MmResponse *r = mm_response(R32(a + 12), MM_LIST);
+        if (!r) { free(items); free(filters); fail(c, "Steam: out of host memory%s%s", "", ""); return 1; }
+        typedef void *(*Req)(void *, uint32_t, MmFilter **, uint32_t, void *);
+        void *req = ((Req)methods[slot])(host, R32(a), filters, R32(a + 8), r);
+        free(items); free(filters);
+        c->eax = req ? rt_handle_new(req, KIND_HLIST) : 0;
+        return 1;
+    }
+    if (!strcmp(method, "GetServerDetails")) {
+        uint32_t handle = R32(a); int32_t index = (int32_t)R32(a + 4);
+        void *req = rt_handle_get(handle, KIND_HLIST);
+        if (!req) { c->eax = 0; return 1; }
+        typedef const void *(*Get)(void *, void *, int32_t);
+        const void *item = ((Get)methods[7])(host, req, index);
+        if (!item) { c->eax = 0; return 1; }
+        uint32_t guest = rt_alloc(372);
+        if (guest) {
+            const uint8_t *h = item; uint8_t *g = rt_write_span(c, guest, 372);
+            memcpy(g, h, 364); memcpy(g + 364, h + 368, 8);
+        }
+        c->eax = guest;
+        return 1;
+    }
+    if (!strcmp(method, "ReleaseRequest")) {
+        uint32_t handle = R32(a);
+        void *req = rt_handle_get(handle, KIND_HLIST);
+        if (req) { typedef void (*Rel)(void *, void *); ((Rel)methods[6])(host, req); }
+        c->eax = 0;
+        return 1;
+    }
+    if (!strcmp(method, "RefreshQuery") || !strcmp(method, "IsRefreshing") || !strcmp(method, "GetServerCount") || !strcmp(method, "RefreshServer")) {
+        void *req = rt_handle_get(R32(a), KIND_HLIST);
+        if (!req) { c->eax = 0; return 1; }
+        if (!strcmp(method, "RefreshQuery")) { typedef void (*F)(void *, void *); ((F)methods[9])(host, req); }
+        else if (!strcmp(method, "IsRefreshing")) { typedef bool (*F)(void *, void *); c->eax = ((F)methods[10])(host, req) ? 1u : 0u; }
+        else if (!strcmp(method, "GetServerCount")) { typedef int (*F)(void *, void *); c->eax = (uint32_t)((F)methods[11])(host, req); }
+        else { typedef void (*F)(void *, void *, int); ((F)methods[12])(host, req, (int)R32(a + 4)); }
+        return 1;
+    }
+    if (!strcmp(method, "CancelQuery") || !strcmp(method, "CancelServerQuery")) {
+        typedef uint32_t (*F)(void *, int32_t);
+        c->eax = ((F)methods[!strcmp(method, "CancelQuery") ? 8 : 16])(host, (int32_t)R32(a));
+        return 1;
+    }
+    return 0;
+}
+
 // Interfaces absentes de l'API flat mais servies par steamclient : appel de la
 // méthode virtuelle de l'objet hôte (ABI C++ ARM64 : this en premier argument).
 // ISteamGameCoordinator001 : SendMessage, IsMessageAvailable, RetrieveMessage.
@@ -505,12 +704,37 @@ static int virtual_bridge(CPU *c, const char *name, uint32_t table, long iface) 
         else { typedef void (*T)(void *); ((T)methods[43])(host); }
         return 1;
     }
-    if (!strcmp(name, "SteamMatchMakingServers002::PingServer")) {
-        // (uint32 unIP, uint16 usPort, ISteamMatchmakingPingResponse *response):
-        // Left 4 Dead 2's server browser calls it during the loading screen. Bring-up stub:
-        // returns a query handle without pinging (the response object is not called).
-        static uint32_t next_query = 0x5151;
-        c->eax = next_query++;
+    if (!strcmp(name, "SteamNetworking006::GetP2PSessionState")) {
+        // bool GetP2PSessionState(CSteamID steamIDRemote, P2PSessionState_t *pConnectionState);
+        // The struct is 20 bytes of flags/ints/uint32/uint16, same layout on both sides.
+        uint32_t object = R32(c->esp + 4), a = c->esp + 8;
+        void *host = object && R32(object) == table ? steam_proxy_host(object) : NULL;
+        if (!host) fail(c, "Steam: %s called on an object that is not a %s proxy", name, interface_version((size_t)iface));
+        typedef struct { uint8_t active, connecting, error, relay; int32_t bytes, packets; uint32_t ip; uint16_t port; uint16_t pad; } P2PSessionState;
+        P2PSessionState state; memset(&state, 0, sizeof(state));
+        uint32_t out = R32(a + 8);
+        uint64_t remote = R64(a);
+        typedef bool (*T)(void *, uint64_t, P2PSessionState *);
+        bool ok = ((T)(*(void ***)host)[6])(host, remote, out ? &state : NULL);
+        if (ok && out) memcpy(rt_write_span(c, out, 20), &state, 20);
+        c->eax = ok ? 1u : 0u;
+        return 1;
+    }
+    if (!strcmp(name, "SteamNetworking006::GetSocketInfo") || !strcmp(name, "SteamNetworking006::GetListenSocketInfo")) {
+        // bool Get{Socket,ListenSocket}Info(handle, SteamIPAddress_t *pIP, uint16 *pPort);
+        uint32_t object = R32(c->esp + 4), a = c->esp + 8;
+        void *host = object && R32(object) == table ? steam_proxy_host(object) : NULL;
+        if (!host) fail(c, "Steam: %s called on an object that is not a %s proxy", name, interface_version((size_t)iface));
+        typedef struct __attribute__((packed)) { uint64_t ip0, ip1; int32_t type; } SteamIPAddress;
+        SteamIPAddress ip; memset(&ip, 0, sizeof(ip)); uint16_t port = 0;
+        int listen = !strcmp(name, "SteamNetworking006::GetListenSocketInfo");
+        typedef bool (*T)(void *, uint32_t, SteamIPAddress *, uint16_t *);
+        bool ok = ((T)(*(void ***)host)[listen ? 19 : 18])(host, R32(a), R32(a + 4) ? &ip : NULL, R32(a + 8) ? &port : NULL);
+        if (ok) {
+            if (R32(a + 4)) memcpy(rt_write_span(c, R32(a + 4), 20), &ip, 20);
+            if (R32(a + 8)) memcpy(rt_write_span(c, R32(a + 8), 2), &port, 2);
+        }
+        c->eax = ok ? 1u : 0u;
         return 1;
     }
     if (sscanf(name, "SteamNetworking006::slot%u", &slot) == 1 && slot == 8) {
@@ -582,6 +806,7 @@ static int method_shim(CPU *c, const char *name) {
     uint32_t table = iface < 0 || ((size_t)iface < steam_interface_count && !vtables) ? 0 : *interface_vtable((size_t)iface);
     pthread_mutex_unlock(&lock);
     if (iface < 0) return 0;
+    if (mm_servers_call(c, name, table, iface)) return 1;
     const SteamMethodInfo *m = find_method(name);
     if ((!m || !m->fn) && virtual_bridge(c, name, table, iface)) return 1;
     if (!m) fail(c, "Steam: %s has no flat function in SDK 1.53a%s", name, "");

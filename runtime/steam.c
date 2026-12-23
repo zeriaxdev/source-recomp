@@ -436,24 +436,65 @@ static MmResponse *mm_response(uint32_t guest, int kind) {
     return r;
 }
 
-// MatchMakingKeyValuePair_t ** filters: the SDK struct holds two inline 256-byte
-// C strings ({ char m_szKey[256]; char m_szValue[256]; }), NOT pointers.
-// (Reading the first 4 chars of m_szKey as a pointer crashed on "game...")
-typedef struct { const char *key, *value; } MmFilter;
+// MatchMakingKeyValuePair_t ** filters: the SDK struct holds two inline
+// 256-byte C strings ({ char m_szKey[256]; char m_szValue[256]; }), NOT
+// pointers. The host steamclient also expects that same 512-byte layout, so
+// copy the guest strings into host arrays of this shape (passing a host
+// {const char *key, *value;} pair made steamclient read a pointer as the key).
+typedef struct { char key[256], value[256]; } MmFilter;
+
+// Reads a NUL-terminated string up to 255 bytes into `out` (256 bytes) from a
+// guest address, checking each 4 KiB guest page is really readable before
+// touching it. Returns 1 when a NUL was copied. Keeps a bad pointer in stale
+// stack data from faulting the whole process.
+static int mm_read_string(uint32_t address, char out[256]) {
+    if (address > UINT32_MAX - 255u) { out[0] = 0; return 0; }
+    for (uint32_t done = 0; done < 256; ) {
+        uint32_t at = address + done;
+        if (!rt_guest_readable(at)) { out[0] = 0; return 0; }
+        uint32_t chunk = 256 - done;
+        uint32_t page_left = 4096u - (at & 4095u);
+        if (chunk > page_left) chunk = page_left;
+        const uint8_t *page = GPTR(at);
+        const uint8_t *nul = memchr(page, 0, chunk);
+        if (nul) {
+            uint32_t n = (uint32_t)(nul - page);
+            memcpy(out + done, page, n);
+            out[done + n] = 0;
+            return 1;
+        }
+        memcpy(out + done, page, chunk);
+        done += chunk;
+    }
+    out[0] = 0;
+    return 0;
+}
+
 static MmFilter **mm_filters(CPU *c, uint32_t array, uint32_t count, MmFilter **items_out) {
     if (!array || !count) { *items_out = NULL; return NULL; }
+    static int trace = -1;
+    if (trace < 0) trace = getenv("P2_STEAM_TRACE") != NULL;
+    if (count > 64) {
+        snprintf(message, sizeof(message), "Steam: RequestServerList: implausible filter count %u", count);
+        rt_trap(c, c->eip, message);
+    }
     MmFilter *items = calloc(count, sizeof(*items));
     MmFilter **ptrs = calloc(count, sizeof(*ptrs));
     if (!items || !ptrs) { free(items); free(ptrs); *items_out = NULL; return NULL; }
     for (uint32_t i = 0; i < count; ++i) {
-        uint32_t pair = R32(array + 4u * i);
-        if (pair) {
-            const char *raw = rt_span(c, pair, 512);
-            if (!memchr(raw, 0, 256) || !memchr(raw + 256, 0, 256))
-                fail(c, "Steam: MatchMakingKeyValuePair_t is not NUL-terminated%s%s", "", "");
-            items[i].key = raw;
-            items[i].value = raw + 256;
-        } else items[i].key = items[i].value = "";
+        uint32_t slot = array + 4u * i;
+        uint32_t pair = 0;
+        if (slot >= array && slot <= UINT32_MAX - 3u && rt_guest_readable(slot) && rt_guest_readable(slot + 3u))
+            pair = R32(slot);
+        int want = pair && pair <= UINT32_MAX - 511u && rt_guest_readable(pair) && rt_guest_readable(pair + 256u);
+        int ok = want && mm_read_string(pair, items[i].key) && mm_read_string(pair + 256u, items[i].value);
+        if (!ok) {
+            items[i].key[0] = 0; items[i].value[0] = 0;
+            if (trace && pair)
+                fprintf(stderr, "[steam] filters[%u] at %#x: unreadable/non-NUL pair %#x (skipped)\n", i, slot, pair);
+        } else if (trace) {
+            fprintf(stderr, "[steam] filters[%u] pair=%#x key=\"%s\" value=\"%s\"\n", i, pair, items[i].key, items[i].value);
+        }
         ptrs[i] = &items[i];
     }
     *items_out = items;
